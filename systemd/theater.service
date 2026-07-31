@@ -1,0 +1,22 @@
+[Unit]
+Description=theater — web remote for play3d
+Documentation=https://github.com/elliottshort/jetson-3d-theater
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+EnvironmentFile=-/etc/default/theater
+# theater starts X itself (via play3d -> xinit) when nothing is running, so it
+# needs the console, not a private one. See install.sh for the Xwrapper.config
+# and group membership this depends on.
+ExecStart=/usr/local/bin/theater
+Restart=on-failure
+RestartSec=5
+# Playback owns the display; do not let a restart race a running mpv.
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

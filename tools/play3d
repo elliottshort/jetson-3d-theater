@@ -1,22 +1,46 @@
 #!/bin/bash
-# play3d — play 3D video frame-packed to a JVC projector (HDMI 1.4a frame packing).
+# play3d — play 3D video to a projector, optionally through an AV receiver.
 #
 # Any container ffmpeg reads (mkv, avi, mp4, m2ts, ts, iso...) and any stereo
-# layout ffmpeg's stereo3d filter understands. Output is 1920x2205: left eye,
-# 45 blank lines, right eye — the raw frame-packing timing the JVC syncs to.
+# layout ffmpeg's stereo3d filter understands, including MVC 3D Blu-ray rips
+# (see mvc3d).
+#
+# Video output formats (--out):
+#   fp    1920x2205 HDMI 1.4a frame packing — full resolution per eye, but a
+#         non-standard video mode. Best direct to the projector. Many AV
+#         receivers and pre-processors will not pass it.
+#   tb    1920x1080 top-and-bottom  — an ordinary 1080p signal, passes through
+#   sbs   1920x1080 side-by-side    — any receiver. Half resolution per eye.
+#   2d    ignore 3D, play normally.
+#
+# Audio (--audio):
+#   auto        bitstream the formats the connected receiver declares (ELD),
+#               PCM if nothing is declared or nothing is connected. Default.
+#   bitstream   force passthrough of ac3,eac3,dts,dts-hd,truehd (Atmos/DTS:X
+#               ride inside TrueHD/DTS-HD, so this covers them).
+#   pcm         always decode locally.
 #
 # Usage: play3d [options] FILE
-#   --fmt X     force input layout (sbsl sbs2l abl ab2l al irl icl, + r variants)
-#   --swap      swap eyes (equivalent to the "r" variant of the detected layout)
-#   --subs[=N]  burn subtitle track N (default 0) into BOTH eyes
-#   --mode M    force video mode (default: chosen from source frame rate)
-#   --2d        ignore 3D, play normally
-#   --dry-run   print what it detected and the filter graph, then exit
+#   --out X       fp | tb | sbs | 2d          (default fp)
+#   --audio X     auto | bitstream | pcm      (default auto)
+#   --audio-device NAME   ALSA device, e.g. hdmi:CARD=HDA,DEV=0
+#   --fmt X       force input layout (sbsl sbs2l abl ab2l al irl icl, + r variants)
+#   --swap        swap eyes (equivalent to the "r" variant of the detected layout)
+#   --subs[=N]    burn subtitle track N (default 0) into BOTH eyes
+#   --mode M      force video mode (default: chosen from --out and frame rate)
+#   --ipc PATH    mpv JSON IPC socket, for remote control (see theater)
+#   --dry-run     print what it detected and the filter graph, then exit
 set -uo pipefail
 
-FMT="" SWAP=0 SUBS="" MODE="" TWOD=0 DRY=0
+OUT=fp AUDIO=auto ADEV="" FMT="" SWAP=0 SUBS="" MODE="" DRY=0 IPC=""
 while [[ $# -gt 0 && "$1" == --* ]]; do
   case "$1" in
+    --out)     OUT="$2"; shift ;;
+    --out=*)   OUT="${1#*=}" ;;
+    --audio)   AUDIO="$2"; shift ;;
+    --audio=*) AUDIO="${1#*=}" ;;
+    --audio-device)   ADEV="$2"; shift ;;
+    --audio-device=*) ADEV="${1#*=}" ;;
     --fmt)     FMT="$2"; shift ;;
     --fmt=*)   FMT="${1#*=}" ;;
     --swap)    SWAP=1 ;;
@@ -24,15 +48,19 @@ while [[ $# -gt 0 && "$1" == --* ]]; do
     --subs=*)  SUBS="${1#*=}" ;;
     --mode)    MODE="$2"; shift ;;
     --mode=*)  MODE="${1#*=}" ;;
-    --2d)      TWOD=1 ;;
+    --ipc)     IPC="$2"; shift ;;
+    --ipc=*)   IPC="${1#*=}" ;;
+    --2d)      OUT=2d ;;
     --dry-run) DRY=1 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,32p' "$0"; exit 0 ;;
     *) echo "unknown flag $1" >&2; exit 1 ;;
   esac
   shift
 done
+case "$OUT" in fp|tb|sbs|2d) ;; *) echo "--out must be fp, tb, sbs or 2d" >&2; exit 1 ;; esac
+case "$AUDIO" in auto|bitstream|pcm) ;; *) echo "--audio must be auto, bitstream or pcm" >&2; exit 1 ;; esac
 FILE="${1:-}"
-[ -f "$FILE" ] || { sed -n '2,14p' "$0"; exit 1; }
+[ -f "$FILE" ] || { sed -n '2,32p' "$0"; exit 1; }
 
 probe() { ffprobe -v error -select_streams v:0 -show_entries "$1" -of "${2:-csv=p=0}" "$FILE" 2>/dev/null; }
 
@@ -40,10 +68,56 @@ W=$(probe stream=width); H=$(probe stream=height)
 FPS_R=$(probe stream=r_frame_rate)
 FPS=$(awk -F/ '{ if ($2) printf "%.3f", $1/$2; else print $1 }' <<<"${FPS_R:-24/1}")
 
+# --- audio -------------------------------------------------------------------
+# HDMI carries no compressed *video* — it is uncompressed baseband, so the box
+# has to decode the picture itself. Audio is the opposite: a receiver wants the
+# undecoded bitstream, because that is the only way it can apply Atmos or DTS:X.
+#
+# The receiver publishes what it can decode in its ELD (EDID-Like Data), which
+# the HDMI audio driver exposes per output pin. Each "short audio descriptor"
+# names one coding type; map the compressed ones onto mpv's spdif names.
+# Nothing connected => no valid ELD => stay on PCM, which is always safe.
+#
+# ALL_SPDIF is what the Orin's HDA codec can physically carry: its pincap
+# reports HBR, which is what TrueHD and DTS-HD Master Audio need (they go out as
+# an 8-channel 192 kHz IEC 61937 burst, not a 2-channel one).
+ALL_SPDIF=ac3,eac3,dts,dts-hd,truehd
+
+detect_eld() {
+  local f dev fmts name
+  for f in /proc/asound/card*/eld#*; do
+    [ -r "$f" ] || continue
+    grep -qE '^eld_valid[[:space:]]+1' "$f" || continue
+    dev="${f##*.}"
+    name=$(awk '/^monitor_name/{$1=""; sub(/^[ \t]+/,""); print}' "$f")
+    fmts=$(awk '/sad[0-9]+_coding_type/ {
+        if ($0 ~ /E-AC-3/)      print "eac3";
+        else if ($0 ~ /AC-3/)   print "ac3";
+        if ($0 ~ /DTS-HD/)      print "dts-hd";
+        else if ($0 ~ /DTS/)    print "dts";
+        if ($0 ~ /MLP/)         print "truehd";
+      }' "$f" | sort -u | paste -sd, -)
+    [ -n "$fmts" ] && { echo "$dev|$fmts|${name:-receiver}"; return 0; }
+  done
+  return 1
+}
+
+SPDIF="" ASINK=""
+if [ "$AUDIO" != pcm ]; then
+  if ELD=$(detect_eld); then
+    ADEV="${ADEV:-hdmi:CARD=HDA,DEV=${ELD%%|*}}"
+    ASINK="${ELD##*|}"
+    SPDIF=$(cut -d'|' -f2 <<<"$ELD")
+  fi
+  # --audio bitstream is a deliberate override: send the burst even when the
+  # sink has not said it can decode it. Adapters, switches and matrices often
+  # strip the ELD while passing the audio through perfectly well.
+  [ "$AUDIO" = bitstream ] && { SPDIF="$ALL_SPDIF"; ASINK="${ASINK:-forced}"; }
+fi
+
 # --- MVC detection -----------------------------------------------------------
 # A 3D Blu-ray rip (MakeMKV) carries the second eye as an MVC substream: H.264
-# NAL type 20. No open-source decoder handles it (see MVC-STATUS.md), and Orin's
-# NVDEC has no MVC block — so say so plainly rather than silently playing 2D.
+# NAL type 20. No stock decoder handles it, so detect it and hand off to mvc3d.
 is_mvc() {
   # (a) a stream openly advertising an MVC profile
   ffprobe -v error -select_streams v -show_entries stream=profile -of csv=p=0 "$FILE" 2>/dev/null |
@@ -96,7 +170,7 @@ detect_name() {
 geom_sbs() { [ "${W:-0}" -ge $(( ${H:-1} * 2 )) ] && echo sbsl || echo sbs2l; }
 geom_tab() { [ "${H:-0}" -ge $(( ${W:-1} )) ]     && echo abl  || echo ab2l; }
 
-if [ -z "$FMT" ] && [ "$TWOD" = 0 ]; then
+if [ -z "$FMT" ] && [ "$OUT" != 2d ]; then
   FMT=$(detect_meta)
   [ -n "$FMT" ] && SRC=metadata
   if [ -z "$FMT" ]; then FMT=$(detect_name); [ -n "$FMT" ] && SRC=filename; fi
@@ -123,8 +197,11 @@ if [ "$SWAP" = 1 ]; then
   esac
 fi
 
-# --- video mode --------------------------------------------------------------
-if [ -z "$MODE" ]; then
+# --- video mode and geometry -------------------------------------------------
+# Only frame packing needs a custom mode. tb/sbs are ordinary 1080p pictures, so
+# leave the display alone unless the caller asked for something specific — that
+# is the entire point of those two formats.
+if [ "$OUT" = fp ] && [ -z "$MODE" ]; then
   case "$FPS" in
     23.9*|23.8*) MODE=1920x2205_23.976 ;;
     24.0*)       MODE=1920x2205_24 ;;
@@ -132,14 +209,18 @@ if [ -z "$MODE" ]; then
     *)           MODE=1920x2205_23.976 ;;
   esac
 fi
-case "$MODE" in
-  1280x1470*) EYE_W=1280 EYE_H=720  GAP=750  PACK_H=1470 ;;
-  *)          EYE_W=1920 EYE_H=1080 GAP=1125 PACK_H=2205 ;;
+case "$OUT" in
+  fp)
+    case "$MODE" in
+      1280x1470*) EYE_W=1280 EYE_H=720  GAP=750  OUT_W=1280 OUT_H=1470 ;;
+      *)          EYE_W=1920 EYE_H=1080 GAP=1125 OUT_W=1920 OUT_H=2205 ;;
+    esac
+    PIXFMT=yuv444p ;;                      # odd height — see build_graph
+  tb|sbs)  OUT_W=1920 OUT_H=1080; PIXFMT=yuv420p ;;
+  2d)      OUT_W="$W" OUT_H="$H"; PIXFMT=yuv420p ;;
 esac
 
 # --- filter graph ------------------------------------------------------------
-# stereo3d normalises ANY layout to above/below full height; then split the two
-# eyes apart and re-stack with the blank active-space band between them.
 build_graph() {
   local pre=""
   if [ -n "$SUBS" ]; then
@@ -149,45 +230,59 @@ build_graph() {
     ln -sf "$(readlink -f "$FILE")" "$SUBLINK"
     pre="subtitles=filename=${SUBLINK}:si=${SUBS},"
   fi
-  # yuv444p, not 420: the packed height is ODD (1080+45+1080=2205) and 2x2 chroma
-  # subsampling cannot represent an odd height — pad silently rounds down to 2204
-  # and the projector never sees valid frame-packing timing.
-  echo "${pre}stereo3d=in=${FMT}:out=abl,scale=${EYE_W}:$((EYE_H*2)):flags=lanczos,format=yuv444p,split[a][c];[a]crop=${EYE_W}:${EYE_H}:0:0[t];[c]crop=${EYE_W}:${EYE_H}:0:${EYE_H}[b];[t]pad=${EYE_W}:${GAP}:0:0:black[tp];[tp][b]vstack"
+  case "$OUT" in
+    # stereo3d already emits exactly these two: half-height above-below and
+    # half-width side-by-side. Just normalise the frame size afterwards.
+    tb)  echo "${pre}stereo3d=in=${FMT}:out=ab2l,scale=${OUT_W}:${OUT_H}:flags=lanczos" ;;
+    sbs) echo "${pre}stereo3d=in=${FMT}:out=sbs2l,scale=${OUT_W}:${OUT_H}:flags=lanczos" ;;
+    fp)
+      # yuv444p, not 420: the packed height is ODD (1080+45+1080=2205) and 2x2
+      # chroma subsampling cannot represent an odd height — pad silently rounds
+      # down to 2204 and the projector never sees valid frame-packing timing.
+      echo "${pre}stereo3d=in=${FMT}:out=abl,scale=${EYE_W}:$((EYE_H*2)):flags=lanczos,format=yuv444p,split[a][c];[a]crop=${EYE_W}:${EYE_H}:0:0[t];[c]crop=${EYE_W}:${EYE_H}:0:${EYE_H}[b];[t]pad=${EYE_W}:${GAP}:0:0:black[tp];[tp][b]vstack" ;;
+  esac
 }
 
-if [ "$TWOD" = 1 ]; then
-  GRAPH=""; MODE=""
-else
-  GRAPH=$(build_graph)
-fi
+if [ "$OUT" = 2d ]; then GRAPH=""; MODE=""; else GRAPH=$(build_graph); fi
 
 if [ "$DRY" = 1 ]; then
-  if [ "$TWOD" = 1 ]; then OUTGEOM="unchanged (2D)"; else OUTGEOM="${EYE_W}x${PACK_H}"; fi
-  printf 'file    : %s\nsource  : %sx%s @ %s fps\nlayout  : %s (from %s)\nmode    : %s -> %s\ngraph   : %s\n' \
-    "$FILE" "$W" "$H" "$FPS" "${FMT:-2d}" "$SRC" "${MODE:-none}" "$OUTGEOM" "${GRAPH:-none}"
-  is_mvc && echo 'note    : MVC 3D rip — right eye decoded by mvc3d (patched ffmpeg), output already frame-packed'
+  printf 'file    : %s\nsource  : %sx%s @ %s fps\nlayout  : %s (from %s)\nout     : %s -> %sx%s\nmode    : %s\naudio   : %s\ngraph   : %s\n' \
+    "$FILE" "$W" "$H" "$FPS" "${FMT:-2d}" "$SRC" "$OUT" "$OUT_W" "$OUT_H" \
+    "${MODE:-unchanged}" \
+    "$([ -n "$SPDIF" ] && echo "bitstream $SPDIF -> ${ASINK} (${ADEV:-default})" || echo 'PCM (nothing connected declared a compressed format)')" \
+    "${GRAPH:-none}"
+  is_mvc && echo 'note    : MVC 3D rip — second eye decoded by mvc3d (patched ffmpeg)'
   exit 0
 fi
 
 # MVC rips carry the right eye as an H.264 MVC substream that stock decoders
-# cannot see. mvc3d decodes it (patched ffmpeg) and hands back an already
-# frame-packed stream, so the stereo3d chain above is bypassed entirely.
+# cannot see. mvc3d decodes it and hands back an already-stacked raw stream, so
+# the stereo3d chain above is bypassed entirely.
 MVC=0
-if [ "$TWOD" = 0 ] && is_mvc; then
+if [ "$OUT" != 2d ] && is_mvc; then
   if command -v mvc3d >/dev/null; then
     MVC=1; GRAPH=""
   else
-    echo "MVC 3D rip, but mvc3d is not installed - see ~/mvc/MVC-STATUS.md" >&2
+    echo "MVC 3D rip, but mvc3d is not installed — see mvc-decoder/build.sh" >&2
     exit 2
   fi
 fi
 
-# --no-keepaspect: the packed frame IS the panel geometry already; letting mpv
-# "correct" its odd aspect ratio would rescale and destroy the eye alignment.
+# --no-keepaspect: in fp the packed frame IS the panel geometry already; letting
+# mpv "correct" its odd aspect ratio would rescale and destroy eye alignment.
 MPV=(mpv --fs --no-osc --osd-level=0 --sub-visibility=no --hwdec=no --no-keepaspect)
+[ -n "$IPC" ] && MPV+=("--input-ipc-server=$IPC")
+if [ -n "$SPDIF" ]; then
+  # Passthrough has to go straight at ALSA: PulseAudio will happily accept the
+  # stream and resample it into noise.
+  MPV+=(--ao=alsa "--audio-spdif=$SPDIF")
+  [ -n "$ADEV" ] && MPV+=("--audio-device=alsa/$ADEV")
+elif [ -n "$ADEV" ]; then
+  MPV+=(--ao=alsa "--audio-device=alsa/$ADEV")
+fi
 if [ "$MVC" = 1 ]; then
-  MPV+=(--demuxer=rawvideo "--demuxer-rawvideo-w=$EYE_W" "--demuxer-rawvideo-h=$PACK_H"
-        --demuxer-rawvideo-mp-format=yuv444p "--demuxer-rawvideo-fps=$FPS"
+  MPV+=(--demuxer=rawvideo "--demuxer-rawvideo-w=$OUT_W" "--demuxer-rawvideo-h=$OUT_H"
+        "--demuxer-rawvideo-mp-format=$PIXFMT" "--demuxer-rawvideo-fps=$FPS"
         "--audio-file=$FILE")
 elif [ -n "$GRAPH" ]; then
   MPV+=(--video-unscaled=no)
@@ -196,27 +291,22 @@ fi
 cleanup() { [ -n "${SUBLINK:-}" ] && rm -f "$SUBLINK"; }
 trap cleanup EXIT
 
-set_mode() {
-  local out; out=$(xrandr | awk '/ connected/{print $1; exit}')
-  [ -z "$out" ] && { echo "no display connected — plug the projector into the DP port" >&2; return 1; }
-  echo "$out"
-}
-
 if [ -n "${DISPLAY:-}" ] || xset -display :0 q &>/dev/null; then
   export DISPLAY="${DISPLAY:-:0}"
-  OUT=$(set_mode) || exit 1
-  [ -n "$MODE" ] && xrandr --output "$OUT" --mode "$MODE"
-  if [ "$MVC" = 1 ]; then mvc3d --pack "$FILE" | "${MPV[@]}" -; else "${MPV[@]}" "$FILE"; fi
-  [ -n "$MODE" ] && xrandr --output "$OUT" --auto
+  XOUT=$(xrandr | awk '/ connected/{print $1; exit}')
+  [ -z "$XOUT" ] && { echo "no display connected — plug the projector into the DP port" >&2; exit 1; }
+  [ -n "$MODE" ] && xrandr --output "$XOUT" --mode "$MODE"
+  if [ "$MVC" = 1 ]; then mvc3d --pack "$OUT" "$FILE" | "${MPV[@]}" -; else "${MPV[@]}" "$FILE"; fi
+  [ -n "$MODE" ] && xrandr --output "$XOUT" --auto
 else
   INNER=$(mktemp); trap 'rm -f "$INNER"; cleanup' EXIT
   {
     echo '#!/bin/bash'
-    echo 'OUT=$(xrandr | awk "/ connected/{print \$1; exit}")'
-    echo '[ -z "$OUT" ] && { echo "no display connected — plug the projector into the DP port"; sleep 5; exit 1; }'
-    [ -n "$MODE" ] && echo "xrandr --output \"\$OUT\" --mode $MODE || { echo 'mode $MODE rejected'; sleep 5; exit 1; }"
+    echo 'XOUT=$(xrandr | awk "/ connected/{print \$1; exit}")'
+    echo '[ -z "$XOUT" ] && { echo "no display connected — plug the projector into the DP port"; sleep 5; exit 1; }'
+    [ -n "$MODE" ] && echo "xrandr --output \"\$XOUT\" --mode $MODE || { echo 'mode $MODE rejected'; sleep 5; exit 1; }"
     if [ "$MVC" = 1 ]; then
-      printf 'mvc3d --pack %q | ' "$FILE"; printf '%q ' "${MPV[@]}"; printf -- '-\n'
+      printf 'mvc3d --pack %q %q | ' "$OUT" "$FILE"; printf '%q ' "${MPV[@]}"; printf -- '-\n'
     else
       printf '%q ' "${MPV[@]}"; printf '%q\n' "$FILE"
     fi

@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""theater — browse a media library and drive play3d from a phone.
+
+The Jetson sits headless next to the projector, so the remote control is a web
+page: open it on any device on the same Tailscale network, tap a film, pick how
+it should reach the projector, and it plays.
+
+    theater [--root DIR] [--bind ADDR] [--port N]
+
+Defaults: root $THEATER_ROOT or ~/Videos, bind 0.0.0.0, port 8380.
+
+Standard library only - this runs on a JetPack image, not a web server.
+"""
+import argparse, html, json, mimetypes, os, re, signal, socket, subprocess, sys, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+VIDEO_EXT = {".mkv", ".mp4", ".m2ts", ".ts", ".avi", ".mov", ".m4v", ".iso", ".webm", ".mpls", ".wmv"}
+IPC_SOCK = "/tmp/theater-mpv.sock"
+
+state = {"proc": None, "path": None, "out": None, "started": 0.0}
+lock = threading.Lock()
+
+
+# --- mpv JSON IPC ------------------------------------------------------------
+def mpv(*command, timeout=1.0):
+    """Send one command to the running mpv. None if it is not up or not answering."""
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        s.connect(IPC_SOCK)
+        s.send((json.dumps({"command": list(command)}) + "\n").encode())
+        buf = b""
+        while b"\n" not in buf:
+            chunk = s.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        s.close()
+        for line in buf.split(b"\n"):
+            if not line:
+                continue
+            msg = json.loads(line)
+            if "error" in msg:            # skip async events, keep the reply
+                return msg.get("data")
+    except OSError:
+        return None
+    return None
+
+
+# --- library -----------------------------------------------------------------
+def scan(root: Path):
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+        for f in sorted(filenames):
+            if Path(f).suffix.lower() in VIDEO_EXT:
+                p = Path(dirpath) / f
+                try:
+                    size = p.stat().st_size
+                except OSError:
+                    continue
+                out.append({
+                    "path": str(p.relative_to(root)),
+                    "name": p.stem,
+                    "dir": str(Path(dirpath).relative_to(root)) or ".",
+                    "gb": round(size / 1e9, 1),
+                    # A rip that names its layout saves play3d a guess, and the
+                    # badge tells the user which files are the interesting ones.
+                    "tag": guess_tag(f),
+                })
+    return out
+
+
+def guess_tag(name: str) -> str:
+    n = name.lower()
+    for pat, tag in (
+        (r"\bmvc\b|\bssif\b|\b3d[-. ]?bd\b", "MVC"),
+        (r"hsbs|half[-. ]?sbs|sbs2", "H-SBS"),
+        (r"fsbs|full[-. ]?sbs", "SBS"),
+        (r"htab|hou|half[-. ]?ou|tb2|ab2", "H-TAB"),
+        (r"\bsbs\b|side[-. ]?by[-. ]?side", "SBS"),
+        (r"\btab\b|\bou\b|over[-. ]?under|top[-. ]?bottom", "TAB"),
+        (r"\b3d\b", "3D"),
+    ):
+        if re.search(pat, n):
+            return tag
+    return ""
+
+
+def display_connected() -> bool:
+    for st in Path("/sys/class/drm").glob("card*/status"):
+        try:
+            if st.read_text().strip() == "connected":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def receiver_name():
+    """Whatever the connected sink calls itself, if it published a valid ELD."""
+    for eld in Path("/proc/asound").glob("card*/eld#*"):
+        try:
+            txt = eld.read_text()
+        except OSError:
+            continue
+        if re.search(r"^eld_valid\s+1", txt, re.M):
+            m = re.search(r"^monitor_name\s+(.+)$", txt, re.M)
+            fmts = sorted(set(re.findall(r"sad\d+_coding_type\s+\S+\s+(\S+)", txt)))
+            return (m.group(1).strip() if m else "receiver"), fmts
+    return None, []
+
+
+# --- playback ----------------------------------------------------------------
+def stop_playback():
+    with lock:
+        proc = state["proc"]
+        if proc and proc.poll() is None:
+            # play3d is a pipeline under xinit; kill the whole group or mpv and
+            # the X server are left holding the display.
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                proc.wait(timeout=5)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                try:
+                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        state.update(proc=None, path=None, out=None, started=0.0)
+
+
+def start_playback(root: Path, rel: str, out: str, audio: str, subs):
+    target = (root / rel).resolve()
+    # Trust boundary: `rel` arrives from the network. Anything that resolves
+    # outside the library root is refused, symlinks included.
+    if not target.is_file() or root.resolve() not in target.parents:
+        raise ValueError("path outside library root")
+    stop_playback()
+    try:
+        os.unlink(IPC_SOCK)
+    except FileNotFoundError:
+        pass
+    cmd = ["play3d", "--out", out, "--audio", audio, "--ipc", IPC_SOCK]
+    if subs not in (None, "", "off"):
+        cmd.append(f"--subs={subs}")
+    cmd.append(str(target))
+    proc = subprocess.Popen(cmd, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    with lock:
+        state.update(proc=proc, path=rel, out=out, started=time.time())
+
+
+def status():
+    with lock:
+        proc, path, out = state["proc"], state["path"], state["out"]
+    playing = bool(proc and proc.poll() is None)
+    if not playing:
+        return {"playing": False, "display": display_connected()}
+    return {
+        "playing": True, "path": path, "out": out,
+        "pos": mpv("get_property", "time-pos") or 0,
+        "len": mpv("get_property", "duration") or 0,
+        "paused": bool(mpv("get_property", "pause")),
+        "display": display_connected(),
+    }
+
+
+# --- http --------------------------------------------------------------------
+class Handler(BaseHTTPRequestHandler):
+    root: Path
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body, ctype="application/json"):
+        data = body if isinstance(body, bytes) else body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/":
+            rname, rfmts = receiver_name()
+            return self._send(200, PAGE.replace("__RECEIVER__", html.escape(
+                f"{rname} — {', '.join(rfmts)}" if rname else
+                "no receiver detected (audio will be PCM)")), "text/html; charset=utf-8")
+        if self.path == "/api/list":
+            return self._send(200, json.dumps(scan(self.root)))
+        if self.path == "/api/status":
+            return self._send(200, json.dumps(status()))
+        self._send(404, b"not found", "text/plain")
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(n) or b"{}")
+        except json.JSONDecodeError:
+            return self._send(400, json.dumps({"error": "bad json"}))
+
+        if self.path == "/api/play":
+            out = body.get("out", "fp")
+            audio = body.get("audio", "auto")
+            if out not in ("fp", "tb", "sbs", "2d") or audio not in ("auto", "bitstream", "pcm"):
+                return self._send(400, json.dumps({"error": "bad option"}))
+            try:
+                start_playback(self.root, body.get("path", ""), out, audio, body.get("subs"))
+            except ValueError as e:
+                return self._send(400, json.dumps({"error": str(e)}))
+            return self._send(200, json.dumps({"ok": True}))
+
+        if self.path == "/api/cmd":
+            cmd = body.get("cmd")
+            if cmd == "stop":
+                stop_playback()
+            elif cmd == "pause":
+                mpv("cycle", "pause")
+            elif cmd == "seek":
+                mpv("seek", float(body.get("n", 0)), "relative")
+            elif cmd == "vol":
+                mpv("add", "volume", float(body.get("n", 0)))
+            else:
+                return self._send(400, json.dumps({"error": "unknown command"}))
+            return self._send(200, json.dumps({"ok": True}))
+
+        self._send(404, json.dumps({"error": "not found"}))
+
+
+PAGE = r"""<!doctype html><html><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>theater</title><style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b0b0d;color:#e8e8ea;font:16px/1.4 system-ui,-apple-system,sans-serif;
+     padding:env(safe-area-inset-top) 0 calc(150px + env(safe-area-inset-bottom))}
+header{padding:14px 16px;border-bottom:1px solid #222;position:sticky;top:0;background:#0b0b0dfa;z-index:2}
+h1{margin:0;font-size:17px;font-weight:600;letter-spacing:.02em}
+.sub{color:#7a7a82;font-size:12px;margin-top:3px}
+#q{width:100%;margin-top:10px;padding:11px 13px;border-radius:9px;border:1px solid #2a2a30;
+   background:#151519;color:#e8e8ea;font-size:16px}
+.grp{color:#6a6a72;font-size:11px;text-transform:uppercase;letter-spacing:.09em;padding:18px 16px 6px}
+.it{display:flex;align-items:center;gap:11px;padding:13px 16px;border-bottom:1px solid #17171b;cursor:pointer}
+.it:active{background:#1b1b21}
+.it .n{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.it .g{color:#5f5f68;font-size:12px;font-variant-numeric:tabular-nums}
+.tag{font-size:10px;font-weight:700;padding:3px 6px;border-radius:5px;background:#1e3a5f;color:#7fb3f0;letter-spacing:.04em}
+.tag.MVC{background:#4a1e5f;color:#d59ff0}
+#bar{position:fixed;left:0;right:0;bottom:0;background:#131317;border-top:1px solid #2a2a30;
+     padding:12px 16px calc(12px + env(safe-area-inset-bottom));z-index:3}
+#now{font-size:13px;color:#b9b9c2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-height:18px}
+#tl{height:3px;background:#2a2a30;border-radius:2px;margin:9px 0 11px}
+#tl i{display:block;height:100%;background:#5b9dd9;border-radius:2px;width:0}
+.row{display:flex;gap:7px}
+button{flex:1;padding:13px 6px;font-size:14px;border-radius:9px;border:1px solid #2f2f38;
+       background:#1d1d23;color:#e8e8ea;cursor:pointer;font-family:inherit}
+button:active{background:#2c2c36}
+dialog{border:none;border-radius:15px;background:#17171c;color:#e8e8ea;padding:20px;width:min(94vw,400px)}
+dialog::backdrop{background:#000b}
+dialog h2{margin:0 0 4px;font-size:16px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+dialog .h{color:#6a6a72;font-size:11px;text-transform:uppercase;letter-spacing:.09em;margin:16px 0 7px}
+.opt{display:flex;gap:7px;flex-wrap:wrap}
+.opt label{flex:1;min-width:74px;text-align:center;padding:11px 5px;border-radius:9px;
+           border:1px solid #2f2f38;background:#1d1d23;font-size:13px;cursor:pointer}
+.opt input{display:none}
+.opt input:checked+span{color:#8fc4f5;font-weight:600}
+.opt label:has(input:checked){border-color:#5b9dd9;background:#1b2a3a}
+.opt .d{display:block;font-size:10px;color:#6a6a72;margin-top:2px}
+</style></head><body>
+<header><h1>theater</h1><div class=sub id=hdr>__RECEIVER__</div>
+<input id=q placeholder="Search library" autocomplete=off></header>
+<div id=list></div>
+<div id=bar><div id=now>Nothing playing</div><div id=tl><i></i></div>
+<div class=row>
+  <button onclick="cmd('seek',-30)">-30s</button>
+  <button onclick="cmd('pause')" id=pp>Pause</button>
+  <button onclick="cmd('seek',30)">+30s</button>
+  <button onclick="cmd('stop')">Stop</button>
+</div></div>
+
+<dialog id=dlg><h2 id=dt></h2><div class=sub id=dp></div>
+<div class=h>Send to projector as</div>
+<div class=opt>
+  <label><input type=radio name=out value=fp checked><span>Frame pack<b class=d>full res, direct</b></span></label>
+  <label><input type=radio name=out value=tb><span>Top/bottom<b class=d>via receiver</b></span></label>
+  <label><input type=radio name=out value=sbs><span>Side by side<b class=d>via receiver</b></span></label>
+  <label><input type=radio name=out value=2d><span>2D<b class=d>ignore 3D</b></span></label>
+</div>
+<div class=h>Audio</div>
+<div class=opt>
+  <label><input type=radio name=audio value=auto checked><span>Auto</span></label>
+  <label><input type=radio name=audio value=bitstream><span>Bitstream</span></label>
+  <label><input type=radio name=audio value=pcm><span>PCM</span></label>
+</div>
+<div class=h>Subtitles</div>
+<div class=opt>
+  <label><input type=radio name=subs value=off checked><span>Off</span></label>
+  <label><input type=radio name=subs value=0><span>Burn track 1</span></label>
+  <label><input type=radio name=subs value=1><span>Burn track 2</span></label>
+</div>
+<div class=row style=margin-top:20px>
+  <button onclick="dlg.close()">Cancel</button>
+  <button onclick=go() style="background:#2a5580;border-color:#3d7ab5">Play</button>
+</div></dialog>
+
+<script>
+let files=[],pick=null;
+const $=s=>document.querySelector(s);
+const val=n=>document.querySelector(`input[name=${n}]:checked`).value;
+
+async function load(){
+  files=await (await fetch('/api/list')).json();
+  draw();
+}
+function draw(){
+  const f=$('#q').value.toLowerCase();
+  const show=files.filter(x=>!f||x.path.toLowerCase().includes(f));
+  const by={};
+  show.forEach(x=>(by[x.dir]=by[x.dir]||[]).push(x));
+  $('#list').innerHTML = show.length ? Object.entries(by).map(([d,xs])=>
+    (d!=='.'?`<div class=grp>${esc(d)}</div>`:'')+
+    xs.map(x=>`<div class=it onclick='open_(${JSON.stringify(x.path)})'>`+
+      (x.tag?`<span class="tag ${x.tag}">${x.tag}</span>`:'')+
+      `<span class=n>${esc(x.name)}</span><span class=g>${x.gb} GB</span></div>`).join('')
+  ).join('') : `<div class=grp>No video files found</div>`;
+}
+const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+
+function open_(p){
+  pick=p;
+  $('#dt').textContent=p.split('/').pop();
+  const t=files.find(x=>x.path===p)?.tag;
+  $('#dp').textContent=t?`detected: ${t}`:'layout will be auto-detected';
+  dlg.showModal();
+}
+async function go(){
+  dlg.close();
+  await post('/api/play',{path:pick,out:val('out'),audio:val('audio'),subs:val('subs')});
+  setTimeout(tick,700);
+}
+const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});
+const cmd=(c,n)=>post('/api/cmd',{cmd:c,n:n}).then(()=>setTimeout(tick,200));
+
+const hms=s=>{s=Math.max(0,Math.round(s));const h=s/3600|0,m=s/60%60|0;
+  return (h?h+':'+String(m).padStart(2,'0'):m)+':'+String(s%60|0).padStart(2,'0')};
+
+async function tick(){
+  let s;try{s=await (await fetch('/api/status')).json()}catch(e){return}
+  if(s.playing){
+    $('#now').textContent=`${s.path.split('/').pop()} — ${s.out} — ${hms(s.pos)} / ${hms(s.len)}`;
+    $('#tl i').style.width=(s.len?100*s.pos/s.len:0)+'%';
+    $('#pp').textContent=s.paused?'Play':'Pause';
+  }else{
+    $('#now').textContent=s.display?'Nothing playing':'Nothing playing — no display connected';
+    $('#tl i').style.width='0';$('#pp').textContent='Pause';
+  }
+}
+$('#q').oninput=draw;
+load();tick();setInterval(tick,1000);
+</script></body></html>"""
+
+
+def main():
+    ap = argparse.ArgumentParser(description="web remote for play3d")
+    ap.add_argument("--root", default=os.environ.get("THEATER_ROOT") or str(Path.home() / "Videos"))
+    ap.add_argument("--bind", default=os.environ.get("THEATER_BIND") or "0.0.0.0")
+    ap.add_argument("--port", type=int, default=int(os.environ.get("THEATER_PORT") or 8380))
+    a = ap.parse_args()
+
+    root = Path(a.root).expanduser().resolve()
+    if not root.is_dir():
+        sys.exit(f"theater: media root {root} does not exist — pass --root or set THEATER_ROOT")
+    Handler.root = root
+
+    srv = ThreadingHTTPServer((a.bind, a.port), Handler)
+    print(f"theater: serving {root} on http://{a.bind}:{a.port}")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        stop_playback()
+
+
+if __name__ == "__main__":
+    main()

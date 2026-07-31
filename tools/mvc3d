@@ -8,15 +8,24 @@
 # intermediates (raw 1080p24 would be ~500 GB for a feature).
 #
 # Usage:
-#   mvc3d --sbs   IN OUT.mkv   full side-by-side 3840x1080 (feed to play3d)
-#   mvc3d --pack  IN           frame-packed 1920x2205 rawvideo on stdout
-#   mvc3d --check IN           decode 4s and report per-eye frame counts
+#   mvc3d --sbs   IN OUT.mkv       full side-by-side 3840x1080 file
+#   mvc3d --pack [LAYOUT] IN       raw stacked frames on stdout, LAYOUT one of
+#                                    fp   1920x2205 frame packing (default)
+#                                    tb   1920x1080 top-and-bottom
+#                                    sbs  1920x1080 side-by-side
+#   mvc3d --check IN               decode 4s and report per-eye frame counts
 set -uo pipefail
 
 FFMVC="${FFMVC:-$HOME/mvc/ff71/ffmpeg}"
 [ -x "$FFMVC" ] || { echo "mvc3d: patched ffmpeg not found at $FFMVC" >&2; exit 1; }
 
-case "${1:-}" in --sbs|--pack|--check) MODE="${1#--}"; shift ;; *) sed -n '2,13p' "$0"; exit 1 ;; esac
+case "${1:-}" in --sbs|--pack|--check) MODE="${1#--}"; shift ;; *) sed -n '2,16p' "$0"; exit 1 ;; esac
+# --pack takes an optional layout before the filename; "2d" is accepted and
+# ignored so play3d can pass its --out value through verbatim.
+LAYOUT=fp
+if [ "$MODE" = pack ]; then
+  case "${1:-}" in fp|tb|sbs|2d) LAYOUT="${1/2d/fp}"; shift ;; esac
+fi
 IN="${1:-}"; [ -f "$IN" ] || { echo "mvc3d: no such file: $IN" >&2; exit 1; }
 OUT="${2:-}"
 DUR=""; [ "$MODE" = check ] && DUR="-t 4"
@@ -48,10 +57,23 @@ case "$MODE" in
       -metadata:s:v:0 stereo_mode=left_right -y "$OUT"
     ;;
   pack)
-    # left / 45 blank lines / right — HDMI 1.4a frame packing. yuv444p because
-    # the packed height is odd and 4:2:0 cannot represent it.
-    ffmpeg -v error -nostdin "${RAWIN[@]}" -i <(left) "${RAWIN[@]}" -i <(right) -lavfi \
-      "[0:v]format=yuv444p[t];[1:v]format=yuv444p[b];[t]pad=${W}:${GAP}:0:0:black[tp];[tp][b]vstack" \
-      -pix_fmt yuv444p -f rawvideo -
+    case "$LAYOUT" in
+      fp)
+        # left / 45 blank lines / right — HDMI 1.4a frame packing. yuv444p
+        # because the packed height is odd and 4:2:0 cannot represent it.
+        GRAPH="[0:v]format=yuv444p[t];[1:v]format=yuv444p[b];[t]pad=${W}:${GAP}:0:0:black[tp];[tp][b]vstack"
+        PIX=yuv444p ;;
+      # tb and sbs are ordinary 1080p pictures, so 4:2:0 is fine and any
+      # receiver will pass them. Fixed 1920x1080 out, whatever the source size,
+      # because that is the geometry play3d hands to mpv.
+      tb)
+        GRAPH="[0:v]scale=1920:540[t];[1:v]scale=1920:540[b];[t][b]vstack"
+        PIX=yuv420p ;;
+      sbs)
+        GRAPH="[0:v]scale=960:1080[l];[1:v]scale=960:1080[r];[l][r]hstack"
+        PIX=yuv420p ;;
+    esac
+    ffmpeg -v error -nostdin "${RAWIN[@]}" -i <(left) "${RAWIN[@]}" -i <(right) \
+      -lavfi "$GRAPH" -pix_fmt "$PIX" -f rawvideo -
     ;;
 esac

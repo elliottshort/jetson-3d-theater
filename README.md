@@ -40,37 +40,85 @@ So this was written from scratch.
 
 ```sh
 git clone https://github.com/elliottshort/jetson-3d-theater
-cd jetson-3d-theater/mvc-decoder
-./build.sh                     # clones FFmpeg n7.1, applies the patch, builds
-./test-conformance.sh          # downloads JVT MVC vectors and checks decoding
+cd jetson-3d-theater
+
+sudo ./install.sh --xorg --service ~/Videos   # tools, modelines, web remote on boot
+cd mvc-decoder && ./build.sh                  # the MVC decoder (only needed for MVC rips)
 ```
 
-Then, with the built `ffmpeg`:
+Then play something:
+
+```sh
+play3d movie.mkv                  # frame-packed, straight to the projector
+play3d --out tb movie.mkv         # ordinary 1080p, survives an AV receiver
+play3d --audio bitstream movie.mkv  # TrueHD/Atmos, DTS-HD/DTS:X to the receiver
+play3d --dry-run movie.mkv        # show what it detected, change nothing
+```
+
+…or open **`http://<box>:8380`** on your phone and tap a film. That is
+`theater`: it lists the library, lets you pick the output format and audio mode,
+and gives you play/pause/seek. The box is headless next to the projector, so
+the remote is a web page rather than a UI on screen.
+
+Layout (side-by-side, over-under, MVC, …) is detected automatically from
+container metadata, then filename, then geometry. `--fmt` overrides it.
+
+<details><summary>Using the decoder directly</summary>
 
 ```sh
 # right eye (the MVC substream) — this is the part nothing else can do
 ffmpeg -thread_type slice -mvc_view 1 -i movie.mkv -f rawvideo right.yuv
 
 # both eyes into one side-by-side file
-tools/mvc3d --sbs movie.mkv movie-sbs.mkv
-
-# play frame-packed straight to a 3D projector
-tools/play3d movie.mkv
+mvc3d --sbs movie.mkv movie-sbs.mkv
 ```
 
 `-thread_type slice` is **required**: frame threading cannot carry per-view
 state, and the decoder will refuse rather than silently corrupt output.
+</details>
+
+## Getting it to the projector
+
+| `--out` | per-eye resolution | video mode | through a receiver |
+|---|---|---|---|
+| `fp` *(default)* | 1920×1080 | 1920×2205 — **non-standard** | often refused |
+| `tb` | 1920×540 | 1920×1080 — ordinary | passes |
+| `sbs` | 960×1080 | 1920×1080 — ordinary | passes |
+
+Use `fp` on a direct connection: it is HDMI 1.4a frame packing, both eyes at
+full resolution, exactly what a 3D Blu-ray player sends. Use `tb` or `sbs` when
+a receiver, matrix or active adapter sits in the middle and will not pass a
+2205-line mode — they are ordinary 1080p pictures that anything will carry.
+
+**With `tb`/`sbs` you must set the 3D format manually in the projector menu.**
+Nothing in the signal identifies them as 3D, so a projector left on Auto shows
+a plausible-looking 2D picture that is really two squashed eyes.
+
+Audio can be **bitstreamed** rather than decoded locally, which is the only way
+the receiver can apply Atmos or DTS:X. `--audio auto` (the default) reads the
+receiver's ELD and passes through whatever it declares; `--audio bitstream`
+forces it for gear that drops the ELD but passes audio fine.
+
+One thing that gets asked for and cannot be done: **HDMI cannot carry a
+compressed video bitstream to the receiver.** It is uncompressed baseband only,
+and no receiver decodes MVC in any case — so the box has to decode, which is
+what the rest of this repo is about. `docs/AV-CHAIN.md` covers this, the
+DisplayPort adapter trap, and the audio path in full.
 
 ## What's here
 
 | Path | |
 |---|---|
+| `install.sh` | install the tools, modelines and web remote |
 | `mvc-decoder/patches/` | the FFmpeg patch (539 insertions, 7 files, against `n7.1`) |
 | `mvc-decoder/build.sh` | clone + apply + configure + build |
 | `mvc-decoder/test-conformance.sh` | fetch JVT MVC conformance vectors, verify |
-| `tools/mvc3d` | decode and pair both eyes (SBS, frame-packed, or per-eye) |
-| `tools/play3d` | frame-packed playback for a 3D projector, any stereo layout |
+| `tools/play3d` | playback: frame packing, top/bottom or side-by-side, any stereo layout, audio passthrough |
+| `tools/mvc3d` | decode and pair both eyes of an MVC rip |
+| `tools/theater` | web remote — browse the library and play from a phone |
+| `systemd/` | run `theater` on boot |
 | `xorg/` | X11 modelines for HDMI 1.4a frame packing |
+| `docs/AV-CHAIN.md` | picking an output format, receivers, adapters, audio bitstreaming |
 | `docs/DESIGN.md` | how the decoder works, and why it's built this way |
 | `docs/VERIFICATION.md` | exactly how the numbers above were measured |
 
@@ -102,6 +150,12 @@ Stated plainly, because they matter if you're going to rely on this:
 6. `co located POCs unavailable` at debug level is expected, not a fault: an
    inter-view reference is a picture from the other view and carries no
    temporal references of its own.
+7. **The receiver-facing paths have not been tested against a receiver.** The
+   development box had nothing plugged into its DisplayPort output, so no EDID
+   and no ELD were ever available. Audio passthrough is built from the codec's
+   declared capabilities (its HDA pin advertises HBR) and from the documented
+   ELD format — the geometry and eye placement are measured, the handshake is
+   not. `--out fp` locking on a real projector is likewise unverified.
 
 ## Licence
 

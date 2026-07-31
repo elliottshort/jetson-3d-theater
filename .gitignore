@@ -4,3 +4,5 @@ mvc-decoder/ffmpeg-mvc/
 mvc-decoder/vectors/
 *.yuv
 *.264
+__pycache__/
+*.pyc

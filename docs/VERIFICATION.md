@@ -73,15 +73,58 @@ Must report **1920×2205**. If you get 2204, the chain is running in yuv420p —
 see `docs/DESIGN.md`.
 
 Eye placement is verified by cropping the packed frame and comparing each band
-against the known source eyes:
+against the known source eyes, all in yuv444p so no scaler is involved:
 
 | band | vs left source | vs right source |
 |---|---|---|
-| rows 0–1079 | **39.4 dB** | 6.8 dB |
-| rows 1125–2204 | 6.8 dB | **40.7 dB** |
+| rows 0–1079 | **54.5 dB** | 39.6 dB |
+| rows 1125–2204 | 39.6 dB | **54.6 dB** |
 
-High against the correct eye, garbage against the wrong one — so eye order and
-row placement are right, not merely plausible.
+Two reference points make those numbers readable, and you should measure both
+on your own material rather than trusting the table:
+
+| | |
+|---|---|
+| left eye vs right eye, full res | 36.9 dB |
+| left eye frame N vs frame N+1 | 46.2 dB |
+
+The correct eye sits ~15 dB above the wrong one, and the wrong-eye figure sits
+just above the inherent difference between the two eyes — which is exactly what
+it should do, because the wrong-eye comparison *is* an eye-to-eye comparison.
+
+**PSNR is a weak discriminator here; do not lean on it alone.** The test
+material is a mostly static resolution chart whose two eyes differ only in a
+small floating badge, so the eyes are already similar (36.9 dB) and every
+comparison lands in the same range. Worse, comparing against a reference built
+through a *different* filter chain costs 10–15 dB on its own — a correctly
+placed band measured against a differently-scaled reference reads about 39 dB,
+which is indistinguishable from a swapped eye. Two habits avoid this:
+
+- compare against a reference produced by the **same** pipeline (same scaler,
+  same pixel format), or use a path with no scaling at all, as above;
+- **look at a frame.** `ffmpeg -i packed.yuv -frames:v 1 out.png`, then check
+  that both eyes are present, correctly placed, and horizontally offset from
+  one another. On this material that is far more conclusive than any dB figure.
+
+Earlier revisions of this file reported 6.8 dB for the wrong-eye comparisons.
+That number does not reproduce and was wrong. The geometry conclusion it was
+offered in support of does hold, by the measurements above.
+
+## 5b. Receiver-safe output formats
+
+`--out tb` and `--out sbs` emit an ordinary 1920x1080 picture, so they survive
+AV receivers and pre-processors that refuse the 1920×2205 frame-packing mode.
+
+```sh
+mvc3d --pack tb movie.mkv | head -c $((1920*1080*3/2*20)) > tb.yuv
+ffmpeg -s 1920x1080 -pix_fmt yuv420p -i tb.yuv -frames:v 1 tb.png
+```
+
+Verified by inspection on the MVC rip: `tb.png` shows the two eyes stacked at
+1920x540 each, the side-by-side equivalent shows them at 960x1080 each, and in
+both the floating badge sits at a different offset within each eye. The
+parallax is present, so these are two genuine views rather than one view
+duplicated — which is the failure this check exists to catch.
 
 ## 6. The patch is reproducible from scratch
 
