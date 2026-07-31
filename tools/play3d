@@ -1,0 +1,226 @@
+#!/bin/bash
+# play3d — play 3D video frame-packed to a JVC projector (HDMI 1.4a frame packing).
+#
+# Any container ffmpeg reads (mkv, avi, mp4, m2ts, ts, iso...) and any stereo
+# layout ffmpeg's stereo3d filter understands. Output is 1920x2205: left eye,
+# 45 blank lines, right eye — the raw frame-packing timing the JVC syncs to.
+#
+# Usage: play3d [options] FILE
+#   --fmt X     force input layout (sbsl sbs2l abl ab2l al irl icl, + r variants)
+#   --swap      swap eyes (equivalent to the "r" variant of the detected layout)
+#   --subs[=N]  burn subtitle track N (default 0) into BOTH eyes
+#   --mode M    force video mode (default: chosen from source frame rate)
+#   --2d        ignore 3D, play normally
+#   --dry-run   print what it detected and the filter graph, then exit
+set -uo pipefail
+
+FMT="" SWAP=0 SUBS="" MODE="" TWOD=0 DRY=0
+while [[ $# -gt 0 && "$1" == --* ]]; do
+  case "$1" in
+    --fmt)     FMT="$2"; shift ;;
+    --fmt=*)   FMT="${1#*=}" ;;
+    --swap)    SWAP=1 ;;
+    --subs)    SUBS=0 ;;
+    --subs=*)  SUBS="${1#*=}" ;;
+    --mode)    MODE="$2"; shift ;;
+    --mode=*)  MODE="${1#*=}" ;;
+    --2d)      TWOD=1 ;;
+    --dry-run) DRY=1 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    *) echo "unknown flag $1" >&2; exit 1 ;;
+  esac
+  shift
+done
+FILE="${1:-}"
+[ -f "$FILE" ] || { sed -n '2,14p' "$0"; exit 1; }
+
+probe() { ffprobe -v error -select_streams v:0 -show_entries "$1" -of "${2:-csv=p=0}" "$FILE" 2>/dev/null; }
+
+W=$(probe stream=width); H=$(probe stream=height)
+FPS_R=$(probe stream=r_frame_rate)
+FPS=$(awk -F/ '{ if ($2) printf "%.3f", $1/$2; else print $1 }' <<<"${FPS_R:-24/1}")
+
+# --- MVC detection -----------------------------------------------------------
+# A 3D Blu-ray rip (MakeMKV) carries the second eye as an MVC substream: H.264
+# NAL type 20. No open-source decoder handles it (see MVC-STATUS.md), and Orin's
+# NVDEC has no MVC block — so say so plainly rather than silently playing 2D.
+is_mvc() {
+  # (a) a stream openly advertising an MVC profile
+  ffprobe -v error -select_streams v -show_entries stream=profile -of csv=p=0 "$FILE" 2>/dev/null |
+    grep -qiE 'stereo high|multiview high' && return 0
+  # (b) NAL type 20 in the elementary stream. No explicit h264_mp4toannexb here:
+  # the raw h264 muxer inserts it automatically, and naming it breaks raw input.
+  ffmpeg -v error -i "$FILE" -map 0:v:0 -c copy -t 20 -f h264 - 2>/dev/null |
+  python3 -c '
+import sys
+d = sys.stdin.buffer.read(); pos = 0
+while True:
+    i = d.find(b"\x00\x00\x01", pos)
+    if i < 0 or i + 3 >= len(d): break
+    if (d[i+3] & 0x1f) == 20: sys.exit(0)   # coded slice extension = MVC
+    pos = i + 3
+sys.exit(1)'
+}
+
+# --- layout detection --------------------------------------------------------
+# Order: explicit flag > container metadata > filename > geometry.
+detect_meta() {
+  # Matroska StereoMode arrives as stream side data ("stereo3d") or a tag.
+  local sd
+  sd=$(ffprobe -v error -select_streams v:0 -show_streams "$FILE" 2>/dev/null |
+       grep -iE '^(TAG:)?stereo_?mode=|^type=.*(side by side|top.*bottom|columns|rows|anaglyph)' | head -1)
+  case "${sd,,}" in
+    *"side by side"*|*"sbs"*) [[ "${sd,,}" == *right* ]] && echo sbsl_r || echo sbsl ;;
+    *"top and bottom"*|*"top-bottom"*|*"topbottom"*) [[ "${sd,,}" == *right* ]] && echo abl_r || echo abl ;;
+    *"columns"*) echo icl ;;
+    *"rows"*)    echo irl ;;
+    *) echo "" ;;
+  esac
+}
+
+detect_name() {
+  local b="${FILE,,}"; b="${b##*/}"
+  case "$b" in
+    *hsbs*|*half-sbs*|*half.sbs*|*sbs2*) echo sbs2l ;;
+    *htab*|*hou*|*half-ou*|*half.ou*|*ab2*|*tb2*) echo ab2l ;;
+    *fsbs*|*full-sbs*|*full.sbs*)                 echo sbsl ;;
+    *sbs*|*side-by-side*|*side.by.side*)          echo SBS_BY_GEOM ;;
+    *tab*|*t\&b*|*ou*|*over.under*|*over-under*|*abl*) echo TAB_BY_GEOM ;;
+    *fs3d*|*frame-seq*|*frame.sequential*)        echo al ;;
+    *) echo "" ;;
+  esac
+}
+
+# Full vs half is a geometry question, not a naming one: a "SBS" file that is
+# 3840x1080 is full-width, 1920x1080 is half-width.
+geom_sbs() { [ "${W:-0}" -ge $(( ${H:-1} * 2 )) ] && echo sbsl || echo sbs2l; }
+geom_tab() { [ "${H:-0}" -ge $(( ${W:-1} )) ]     && echo abl  || echo ab2l; }
+
+if [ -z "$FMT" ] && [ "$TWOD" = 0 ]; then
+  FMT=$(detect_meta)
+  [ -n "$FMT" ] && SRC=metadata
+  if [ -z "$FMT" ]; then FMT=$(detect_name); [ -n "$FMT" ] && SRC=filename; fi
+  case "$FMT" in
+    SBS_BY_GEOM) FMT=$(geom_sbs) ;;
+    TAB_BY_GEOM) FMT=$(geom_tab) ;;
+    sbsl_r) FMT=$(geom_sbs); FMT="${FMT%l}r" ;;
+    abl_r)  FMT=$(geom_tab); FMT="${FMT%l}r" ;;
+  esac
+  if [ -z "$FMT" ]; then
+    # ponytail: last resort — unusually wide or tall means packed stereo.
+    if   [ "${W:-0}" -ge $(( ${H:-1} * 3 )) ]; then FMT=sbsl; SRC=geometry
+    elif [ "${H:-0}" -ge $(( ${W:-1} ))     ]; then FMT=abl;  SRC=geometry
+    else FMT=sbs2l; SRC="guess (assuming half-SBS)"; fi
+  fi
+fi
+[ -n "${SRC:-}" ] || SRC="--fmt"
+
+# --swap flips left/right by switching to the "r" variant.
+if [ "$SWAP" = 1 ]; then
+  case "$FMT" in
+    *l)  FMT="${FMT%l}r" ;;
+    *r)  FMT="${FMT%r}l" ;;
+  esac
+fi
+
+# --- video mode --------------------------------------------------------------
+if [ -z "$MODE" ]; then
+  case "$FPS" in
+    23.9*|23.8*) MODE=1920x2205_23.976 ;;
+    24.0*)       MODE=1920x2205_24 ;;
+    59.9*|60.0*|50.0*) [ "${H:-0}" -le 720 ] && MODE=1280x1470_60 || MODE=1920x2205_23.976 ;;
+    *)           MODE=1920x2205_23.976 ;;
+  esac
+fi
+case "$MODE" in
+  1280x1470*) EYE_W=1280 EYE_H=720  GAP=750  PACK_H=1470 ;;
+  *)          EYE_W=1920 EYE_H=1080 GAP=1125 PACK_H=2205 ;;
+esac
+
+# --- filter graph ------------------------------------------------------------
+# stereo3d normalises ANY layout to above/below full height; then split the two
+# eyes apart and re-stack with the blank active-space band between them.
+build_graph() {
+  local pre=""
+  if [ -n "$SUBS" ]; then
+    # Burn subs before the split so they appear in both eyes. Symlink to a
+    # colon/comma-free path — escaping filenames inside lavfi is a losing game.
+    SUBLINK=$(mktemp -u /tmp/play3dsub.XXXXXX).mkv
+    ln -sf "$(readlink -f "$FILE")" "$SUBLINK"
+    pre="subtitles=filename=${SUBLINK}:si=${SUBS},"
+  fi
+  # yuv444p, not 420: the packed height is ODD (1080+45+1080=2205) and 2x2 chroma
+  # subsampling cannot represent an odd height — pad silently rounds down to 2204
+  # and the projector never sees valid frame-packing timing.
+  echo "${pre}stereo3d=in=${FMT}:out=abl,scale=${EYE_W}:$((EYE_H*2)):flags=lanczos,format=yuv444p,split[a][c];[a]crop=${EYE_W}:${EYE_H}:0:0[t];[c]crop=${EYE_W}:${EYE_H}:0:${EYE_H}[b];[t]pad=${EYE_W}:${GAP}:0:0:black[tp];[tp][b]vstack"
+}
+
+if [ "$TWOD" = 1 ]; then
+  GRAPH=""; MODE=""
+else
+  GRAPH=$(build_graph)
+fi
+
+if [ "$DRY" = 1 ]; then
+  if [ "$TWOD" = 1 ]; then OUTGEOM="unchanged (2D)"; else OUTGEOM="${EYE_W}x${PACK_H}"; fi
+  printf 'file    : %s\nsource  : %sx%s @ %s fps\nlayout  : %s (from %s)\nmode    : %s -> %s\ngraph   : %s\n' \
+    "$FILE" "$W" "$H" "$FPS" "${FMT:-2d}" "$SRC" "${MODE:-none}" "$OUTGEOM" "${GRAPH:-none}"
+  is_mvc && echo 'note    : MVC 3D rip — right eye decoded by mvc3d (patched ffmpeg), output already frame-packed'
+  exit 0
+fi
+
+# MVC rips carry the right eye as an H.264 MVC substream that stock decoders
+# cannot see. mvc3d decodes it (patched ffmpeg) and hands back an already
+# frame-packed stream, so the stereo3d chain above is bypassed entirely.
+MVC=0
+if [ "$TWOD" = 0 ] && is_mvc; then
+  if command -v mvc3d >/dev/null; then
+    MVC=1; GRAPH=""
+  else
+    echo "MVC 3D rip, but mvc3d is not installed - see ~/mvc/MVC-STATUS.md" >&2
+    exit 2
+  fi
+fi
+
+# --no-keepaspect: the packed frame IS the panel geometry already; letting mpv
+# "correct" its odd aspect ratio would rescale and destroy the eye alignment.
+MPV=(mpv --fs --no-osc --osd-level=0 --sub-visibility=no --hwdec=no --no-keepaspect)
+if [ "$MVC" = 1 ]; then
+  MPV+=(--demuxer=rawvideo "--demuxer-rawvideo-w=$EYE_W" "--demuxer-rawvideo-h=$PACK_H"
+        --demuxer-rawvideo-mp-format=yuv444p "--demuxer-rawvideo-fps=$FPS"
+        "--audio-file=$FILE")
+elif [ -n "$GRAPH" ]; then
+  MPV+=(--video-unscaled=no)
+fi
+[ -n "$GRAPH" ] && MPV+=("--vf=lavfi=[$GRAPH]")
+cleanup() { [ -n "${SUBLINK:-}" ] && rm -f "$SUBLINK"; }
+trap cleanup EXIT
+
+set_mode() {
+  local out; out=$(xrandr | awk '/ connected/{print $1; exit}')
+  [ -z "$out" ] && { echo "no display connected — plug the projector into the DP port" >&2; return 1; }
+  echo "$out"
+}
+
+if [ -n "${DISPLAY:-}" ] || xset -display :0 q &>/dev/null; then
+  export DISPLAY="${DISPLAY:-:0}"
+  OUT=$(set_mode) || exit 1
+  [ -n "$MODE" ] && xrandr --output "$OUT" --mode "$MODE"
+  if [ "$MVC" = 1 ]; then mvc3d --pack "$FILE" | "${MPV[@]}" -; else "${MPV[@]}" "$FILE"; fi
+  [ -n "$MODE" ] && xrandr --output "$OUT" --auto
+else
+  INNER=$(mktemp); trap 'rm -f "$INNER"; cleanup' EXIT
+  {
+    echo '#!/bin/bash'
+    echo 'OUT=$(xrandr | awk "/ connected/{print \$1; exit}")'
+    echo '[ -z "$OUT" ] && { echo "no display connected — plug the projector into the DP port"; sleep 5; exit 1; }'
+    [ -n "$MODE" ] && echo "xrandr --output \"\$OUT\" --mode $MODE || { echo 'mode $MODE rejected'; sleep 5; exit 1; }"
+    if [ "$MVC" = 1 ]; then
+      printf 'mvc3d --pack %q | ' "$FILE"; printf '%q ' "${MPV[@]}"; printf -- '-\n'
+    else
+      printf '%q ' "${MPV[@]}"; printf '%q\n' "$FILE"
+    fi
+  } > "$INNER"
+  chmod +x "$INNER"
+  xinit "$INNER" -- :0 -quiet
+fi

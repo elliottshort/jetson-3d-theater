@@ -1,0 +1,6 @@
+# build tree created by mvc-decoder/build.sh
+mvc-decoder/ffmpeg-mvc/
+# conformance bitstreams fetched by test-conformance.sh (not redistributed here)
+mvc-decoder/vectors/
+*.yuv
+*.264

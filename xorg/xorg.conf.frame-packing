@@ -1,0 +1,33 @@
+# Jetson Orin Nano — 3D frame-packing setup for JVC RS3000
+# Base: NVIDIA minimal Tegra config. Added: Monitor/Screen sections with
+# HDMI 1.4a frame-packing modelines (1920x2205 = 1080 + 45 blank + 1080)
+# and ModeValidation overrides so the non-EDID mode is accepted.
+
+Section "Module"
+    Disable     "dri"
+    SubSection  "extmod"
+        Option  "omit xfree86-dga"
+    EndSubSection
+EndSection
+
+Section "Monitor"
+    Identifier  "Projector"
+    # 1080p24 frame packing per HDMI 1.4a: pclk 148.5MHz, 2750x2250 total
+    Modeline "1920x2205_23.976" 148.352 1920 2558 2602 2750 2205 2209 2214 2250 +hsync +vsync
+    Modeline "1920x2205_24"     148.500 1920 2558 2602 2750 2205 2209 2214 2250 +hsync +vsync
+    # 720p60 frame packing: 720 + 30 blank + 720, 1650x1500 total @ 148.5MHz
+    Modeline "1280x1470_60"     148.500 1280 1390 1430 1650 1470 1475 1480 1500 +hsync +vsync
+EndSection
+
+Section "Device"
+    Identifier  "Tegra0"
+    Driver      "nvidia"
+    Option      "AllowEmptyInitialConfiguration" "true"
+    Option      "ModeValidation" "AllowNonEdidModes,NoVertRefreshCheck,NoHorizSyncCheck,NoMaxPClkCheck,NoEdidMaxPClkCheck,NoVirtualSizeCheck"
+EndSection
+
+Section "Screen"
+    Identifier  "Screen0"
+    Device      "Tegra0"
+    Monitor     "Projector"
+EndSection

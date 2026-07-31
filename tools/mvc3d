@@ -1,0 +1,57 @@
+#!/bin/bash
+# mvc3d — decode an MVC (3D Blu-ray) rip into a normal stereo stream.
+#
+# The right eye of a 3D Blu-ray is an H.264 MVC substream (NAL type 20) that no
+# stock decoder can read. The patched ffmpeg in ~/mvc/ff71 decodes it. The base
+# (left) eye is ordinary H.264, so stock ffmpeg handles it — and is bit-exact.
+# Both eyes are streamed through process substitution and stacked; no giant
+# intermediates (raw 1080p24 would be ~500 GB for a feature).
+#
+# Usage:
+#   mvc3d --sbs   IN OUT.mkv   full side-by-side 3840x1080 (feed to play3d)
+#   mvc3d --pack  IN           frame-packed 1920x2205 rawvideo on stdout
+#   mvc3d --check IN           decode 4s and report per-eye frame counts
+set -uo pipefail
+
+FFMVC="${FFMVC:-$HOME/mvc/ff71/ffmpeg}"
+[ -x "$FFMVC" ] || { echo "mvc3d: patched ffmpeg not found at $FFMVC" >&2; exit 1; }
+
+case "${1:-}" in --sbs|--pack|--check) MODE="${1#--}"; shift ;; *) sed -n '2,13p' "$0"; exit 1 ;; esac
+IN="${1:-}"; [ -f "$IN" ] || { echo "mvc3d: no such file: $IN" >&2; exit 1; }
+OUT="${2:-}"
+DUR=""; [ "$MODE" = check ] && DUR="-t 4"
+
+read -r W H FPS < <(ffprobe -v error -select_streams v:0 \
+  -show_entries stream=width,height,r_frame_rate -of csv=p=0 "$IN" | tr ',' ' ')
+[ -n "${W:-}" ] || { echo "mvc3d: cannot probe $IN" >&2; exit 1; }
+GAP=$(( (H * 1125) / 1080 ))          # 1080 -> 1125: 45 blank lines of active space
+
+# Left eye: stock ffmpeg decodes the base view (it simply ignores the MVC NALs).
+left()  { ffmpeg -v error -nostdin $DUR -i "$IN" -map 0:v:0 -pix_fmt yuv420p -f rawvideo -; }
+# Right eye: patched decoder. Frame threading cannot carry per-view state, so
+# slice threading only.
+right() { "$FFMVC" -v error -nostdin -thread_type slice -threads 3 -mvc_view 1 $DUR \
+                   -i "$IN" -map 0:v:0 -pix_fmt yuv420p -f rawvideo - 2>/dev/null; }
+
+RAWIN=(-s "${W}x${H}" -pix_fmt yuv420p -r "$FPS" -f rawvideo)
+
+case "$MODE" in
+  check)
+    echo -n "  left  eye: "; left  2>/dev/null | wc -c | awk -v f=$((W*H*3/2)) '{print $1/f, "frames"}'
+    echo -n "  right eye: "; right 2>/dev/null | wc -c | awk -v f=$((W*H*3/2)) '{print $1/f, "frames"}'
+    ;;
+  sbs)
+    [ -n "$OUT" ] || { echo "mvc3d --sbs needs an output file" >&2; exit 1; }
+    ffmpeg -v error -stats "${RAWIN[@]}" -i <(left) "${RAWIN[@]}" -i <(right) \
+      -i "$IN" -lavfi "[0:v][1:v]hstack" \
+      -map 2:a? -c:a copy -c:v libx264 -crf 18 -preset veryfast -pix_fmt yuv420p \
+      -metadata:s:v:0 stereo_mode=left_right -y "$OUT"
+    ;;
+  pack)
+    # left / 45 blank lines / right — HDMI 1.4a frame packing. yuv444p because
+    # the packed height is odd and 4:2:0 cannot represent it.
+    ffmpeg -v error -nostdin "${RAWIN[@]}" -i <(left) "${RAWIN[@]}" -i <(right) -lavfi \
+      "[0:v]format=yuv444p[t];[1:v]format=yuv444p[b];[t]pad=${W}:${GAP}:0:0:black[tp];[tp][b]vstack" \
+      -pix_fmt yuv444p -f rawvideo -
+    ;;
+esac
