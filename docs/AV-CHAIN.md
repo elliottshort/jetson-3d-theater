@@ -118,6 +118,7 @@ Three things worth knowing:
 
 ## Status of these claims
 
+
 Measured on the hardware: the codec's HBR and format capabilities, the ELD
 parsing, and the geometry and eye placement of all three video formats (see
 `VERIFICATION.md`).

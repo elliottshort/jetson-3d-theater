@@ -24,28 +24,41 @@ lock = threading.Lock()
 
 # --- mpv JSON IPC ------------------------------------------------------------
 def mpv(*command, timeout=1.0):
-    """Send one command to the running mpv. None if it is not up or not answering."""
+    """Send one command to the running mpv. None if it is not up or not answering.
+
+    mpv interleaves asynchronous events with command replies on the same
+    socket, so keep reading until a line carrying "error" shows up rather than
+    assuming the first line back is the answer — and tolerate a partial line,
+    which is what a 4 KiB read boundary in the middle of an event looks like.
+    """
+    deadline = time.monotonic() + timeout
     try:
-        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(timeout)
-        s.connect(IPC_SOCK)
-        s.send((json.dumps({"command": list(command)}) + "\n").encode())
-        buf = b""
-        while b"\n" not in buf:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            buf += chunk
-        s.close()
-        for line in buf.split(b"\n"):
-            if not line:
-                continue
-            msg = json.loads(line)
-            if "error" in msg:            # skip async events, keep the reply
-                return msg.get("data")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(IPC_SOCK)
+            s.sendall((json.dumps({"command": list(command)}) + "\n").encode())
+            buf = b""
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                s.settimeout(left)
+                chunk = s.recv(4096)
+                if not chunk:
+                    return None
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    if not line.strip():
+                        continue
+                    try:
+                        msg = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if "error" in msg:    # a reply; anything else is an event
+                        return msg.get("data")
     except OSError:
         return None
-    return None
 
 
 # --- library -----------------------------------------------------------------

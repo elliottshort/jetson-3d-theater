@@ -31,10 +31,15 @@ So this was written from scratch.
 
 | Check | Result |
 |---|---|
-| Base view vs stock FFmpeg | **bit-identical** (PSNR = ∞) |
 | Dependent view, full 2954-frame film | **2954/2954 frames, 0 errors** |
+| Right eye contaminated by the base view? | **0 of 24 frames** identical to the left eye |
 | Decode speed, Jetson Orin Nano | **177 fps — 7.4× realtime** |
+| JVT MVC conformance vectors | **5 of 5 decode both views**, 0 errors |
 | Patch applied to pristine `n7.1` | applies clean, builds, **bit-identical output** |
+
+An earlier version of this table claimed the base view was bit-identical to
+stock FFmpeg. **That was wrong** — `-mvc_view 0` is broken, see limitation 3.
+It does not affect playback, because the left eye comes from stock FFmpeg.
 
 ## Quick start
 
@@ -110,7 +115,7 @@ DisplayPort adapter trap, and the audio path in full.
 | Path | |
 |---|---|
 | `install.sh` | install the tools, modelines and web remote |
-| `mvc-decoder/patches/` | the FFmpeg patch (539 insertions, 7 files, against `n7.1`) |
+| `mvc-decoder/patches/` | the FFmpeg patch (627 insertions, 7 files, against `n7.1`) |
 | `mvc-decoder/build.sh` | clone + apply + configure + build |
 | `mvc-decoder/test-conformance.sh` | fetch JVT MVC conformance vectors, verify |
 | `tools/play3d` | playback: frame packing, top/bottom or side-by-side, any stereo layout, audio passthrough |
@@ -126,25 +131,27 @@ DisplayPort adapter trap, and the audio path in full.
 
 Stated plainly, because they matter if you're going to rely on this:
 
-1. **Inter-view reference list modification (`modification_of_pic_nums_idc`
-   4/5) is not implemented.** Streams that reorder inter-view references log
-   `illegal modification_of_pic_nums_idc` and that slice is not decoded
-   correctly. Measured: **0 occurrences across all 2954 frames of a real 3D
-   Blu-ray**, but present in the JVT multi-view conformance vectors. Stereo
-   Blu-ray content does not appear to use it. **This is the best first
-   contribution if you want to help** — roughly 30 lines in `h264_refs.c`.
-2. **Stereo only.** Two views. The subset SPS parser reads up to 16, but only
-   view order index 1 is wired for inter-view prediction.
-3. **In-decoder side-by-side (`-mvc_mode 1`) is experimental and off by
+1. **Stereo only.** Two views. The subset SPS parser reads up to 16, but only
+   view order index 1 is wired for inter-view prediction. A reference to any
+   other view logs `not decoded (stereo only)` and is skipped rather than
+   failing the slice.
+2. **In-decoder side-by-side (`-mvc_mode 1`) is experimental and off by
    default.** It needs both views' output-reorder pipelines in step; under
    per-view state swapping the base view's pipeline drops frames (2826 of
    2954). Pair the eyes outside the decoder instead — that is what `mvc3d`
-   does, using the two paths that are provably exact.
-4. **Multi-view (more than two views) is out of scope.** Several JVT
-   conformance vectors are many-view raw elementary streams that decode to 0
-   frames — note that *stock, unpatched FFmpeg also decodes 0 frames* on those
-   same files, so this is not a regression introduced here. The target is
-   stereo Blu-ray content.
+   does.
+3. **`-mvc_view 0` is broken — do not use it to extract a base view.** It
+   emits the correct base-view picture on even outputs and a *dependent-view*
+   picture on odd ones, and drops frames (230 where an unpatched decoder emits
+   240, over a 10 s segment). Same root cause as limitation 2: the two views'
+   output-reorder pipelines are not in step. **This does not affect playback** —
+   `mvc3d` takes the left eye from **stock** FFmpeg and only ever uses the
+   patched binary for `-mvc_view 1`, which is clean (0 of 24 frames identical
+   to the left eye). If you want a base view, use any unpatched decoder; it is
+   ordinary H.264. Fixing this is the most useful contribution available.
+4. **Multi-view (more than two views) is out of scope.** The JVT conformance
+   vectors are many-view streams; this decodes view order index 0 and 1 of
+   them and ignores the rest. The target is stereo Blu-ray content.
 5. **Progressive frame coding only** — tested on progressive 1080p24 content.
    Field/PAFF/MBAFF MVC is untested.
 6. `co located POCs unavailable` at debug level is expected, not a fault: an

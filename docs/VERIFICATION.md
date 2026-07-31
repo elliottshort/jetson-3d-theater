@@ -19,19 +19,70 @@ NAL histogram of a real rip (8 s): 1104× type 1, 54× type 5, 1158× **type 20*
 9× **type 15**, 193× AUD. Type 20 is the second eye; type 15 is what stock
 FFmpeg rejects.
 
-## 2. The base view is not disturbed
+## 2. The base view — `-mvc_view 0` is BROKEN
 
-The patch must not change ordinary H.264 decoding.
+This section previously claimed the base view was bit-identical to stock
+FFmpeg. **That is wrong**, and the test that produced it was flawed twice over.
+The correct test and the real result:
 
 ```sh
-ffmpeg          -i movie.mkv -frames:v 61 -pix_fmt yuv420p -f rawvideo stock.yuv
+# control MUST be the same FFmpeg version, unpatched — not the distro's ffmpeg
+pristine-n7.1/ffmpeg -i movie.mkv -fps_mode passthrough -frames:v 61 \
+                     -pix_fmt yuv420p -f rawvideo pristine.yuv
 ./ffmpeg -mvc_mode 0 -mvc_view 0 -thread_type slice \
-                -i movie.mkv -frames:v 61 -pix_fmt yuv420p -f rawvideo mine.yuv
-ffmpeg -s 1920x1080 -pix_fmt yuv420p -i mine.yuv \
-       -s 1920x1080 -pix_fmt yuv420p -i stock.yuv -lavfi psnr -f null -
+         -i movie.mkv -fps_mode passthrough -frames:v 61 \
+         -pix_fmt yuv420p -f rawvideo mine.yuv
+cmp pristine.yuv mine.yuv
 ```
 
-Result: **PSNR = inf** — bit-identical.
+Result: **they differ, at frame 1.** Hashing each frame and matching it against
+the pristine output shows the pattern exactly:
+
+```
+patched output frame ->  0  -1   2  -1   4  -1   6  -1   8  -1  10  -1 ...
+index in pristine output 0   1   2   3   4   5   6   7   8   9  10  11   <- ideal
+```
+
+Even outputs are the correct base-view picture. **Every odd output is a
+dependent-view picture**, bit-identical to what `-mvc_view 1` emits at the same
+index. Frame counts disagree too: over a 10 s segment, pristine emits 240
+frames and `-mvc_view 0` emits 230.
+
+`-mvc_view 1` is *not* affected — see section 3 — and neither is playback,
+because `mvc3d` takes the left eye from **stock** FFmpeg and only ever uses the
+patched binary for `-mvc_view 1`. But `-mvc_view 0` should not be used to
+extract a base view. Use an unpatched FFmpeg for that; it is ordinary H.264 and
+every decoder handles it.
+
+Two methodology errors produced the original false "inf", both worth avoiding:
+
+- **The control was a different FFmpeg version.** The comparison ran the
+  distro's `ffmpeg` (4.4.2) against the patched n7.1 build. To attribute a
+  difference to the patch, the control must be the *same version, unpatched*.
+  (For the record 4.4.2 and pristine n7.1 are byte-identical on this file, so
+  the version was not itself the problem — but the test could not have shown
+  that.)
+- **CFR padding hid the frame counts.** Without `-fps_mode passthrough`,
+  ffmpeg duplicates frames to fill a constant-rate timeline, so a decoder that
+  drops or misorders frames can still emit exactly the expected number. Always
+  pass `-fps_mode passthrough` when counting decoder output.
+
+## 3. The dependent view decodes
+
+```sh
+./ffmpeg -thread_type slice -threads 6 -mvc_view 1 \
+         -i movie.mkv -fps_mode passthrough -f rawvideo -y /dev/null
+```
+
+Result: **2954 frames, 0 errors** (excluding the expected debug-level
+`co located POCs unavailable`), at **177 fps ≈ 7.4× realtime** on a Jetson
+Orin Nano Super.
+
+Checked for the contamination that affects `-mvc_view 0`: over the first 24
+frames, **0 of 24** right-eye frames are bit-identical to the corresponding
+left-eye frame, and there are no duplicates within the right eye. A genuine
+dependent-view picture never equals its base-view partner, so this is the check
+that catches a leaked or repeated view.
 
 ## 3. The dependent view decodes
 
@@ -143,17 +194,31 @@ cd mvc-decoder && ./test-conformance.sh
 ```
 
 Downloads the JVT MVC conformance bitstreams and decodes both views of each.
-Observed on the reference build:
+This is also the before/after for inter-view reference list modification
+(`modification_of_pic_nums_idc` 4/5, H.8.2.1.2), measured with two builds that
+differ *only* by that change:
 
-| Vector | base | dependent | |
+| Vector | before (base/dep) | after (base/dep) | `illegal ..._idc` errors |
 |---|---|---|---|
-| `MVCNV-3` | 9 | 9 | reports unimplemented inter-view ref list modification |
-| `MVCDS-4` | 9 | 7 | same |
-| `MVCNV-2`, `MVCSPS-1`, `MVCDS-5` | 0 | 0 | **stock FFmpeg also decodes 0 frames** on these |
+| `MVCNV-2`  | 0/0 | **9/13** | 126 → 0 |
+| `MVCNV-3`  | 9/9 | **9/10** | 18 → 0 |
+| `MVCSPS-1` | 0/0 | **9/9**  | 18 → 0 |
+| `MVCDS-4`  | 9/7 | **9/9**  | 4 → 0 |
+| `MVCDS-5`  | 0/0 | **9/9**  | 18 → 0 |
 
-Two things worth being clear about. `illegal modification_of_pic_nums_idc`
-marks inter-view reference list modification, which is **not implemented** (see
-README limitation 1); a real stereo Blu-ray showed 0 occurrences across 2954
-frames. And the vectors that decode nothing fail identically on unpatched
-upstream FFmpeg — they are many-view raw elementary streams, not stereo
-content, and are outside what this patch targets.
+All five now decode both views, and all 184 errors are gone. Three vectors went
+from decoding nothing at all to decoding fully — an unhandled reordering op
+aborted the slice, and everything after it in that stream fell over.
+
+A real stereo Blu-ray showed **0 occurrences** of idc 4/5 across all 2954
+frames, so this changes nothing for Blu-ray content; it matters for conformance
+and for anyone feeding this multi-view material.
+
+Two corrections to earlier revisions of this section:
+
+- It claimed `MVCNV-2`, `MVCSPS-1` and `MVCDS-5` decode 0 frames on **stock**
+  FFmpeg too. They do not — unpatched n7.1 decodes **9 base-view frames** from
+  every one of the five. The 0/0 was this patch failing on them, not upstream.
+- Frame counts here are measured with `-fps_mode passthrough`. Without it,
+  ffmpeg pads to a constant frame rate and a decoder that drops frames still
+  appears to emit the expected number.
